@@ -1,0 +1,36 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0
+# tbnet-ring on [KO] | off | status: puts the built module beside the kernel's own, or takes it away. Run as root.
+# The kernel's own file is never changed: a module in updates/ is chosen over it. Nothing is reloaded; it takes effect at
+# the next boot, or after a rebuilt initramfs if that holds the driver (README). KVER=VERSION works on another installed kernel; ROOT=DIR is for tests.
+set -euo pipefail
+R=${ROOT:-} V=${KVER:-$(uname -r)}
+U=$R/lib/modules/$V/updates; F=$U/thunderbolt_net.ko; MARK=$U/thunderbolt_net.tbnet-ring
+KO=${2:-$(dirname "$(readlink -f "$0")")/build/thunderbolt_net.ko}
+dep() { depmod ${R:+-b "$R"} "$V"; }
+chosen() { modinfo ${R:+-b "$R"} -k "$V" -n thunderbolt_net; }
+die() { echo "tbnet-ring: $*" >&2; exit 1; }
+sha() { sha256sum "$1" | cut -d' ' -f1; }
+ours() { [ -e "$MARK" ] && { [ ! -e "$F" ] || grep -qx "$(sha "$F")" "$MARK"; }; }   # MARK: the sha256 of what was installed
+undo() {   # the module is deleted only once the index no longer names it
+  [ ! -e "$F" ] || mv "$F" "$F.off"
+  dep || { [ ! -e "$F.off" ] || mv "$F.off" "$F"; die "depmod failed, so the module stays: run 'tbnet-ring off' again before you restart"; }
+  rm -f "$F.off" "$F.new" "$MARK"
+}
+case ${1:-} in
+on)
+  [ -f "$KO" ] || die "$KO is missing: run build.sh first"
+  [ ! -e "$F" ] || ours || die "$F exists and is not ours: left alone"
+  STOCK=$(find "$R/lib/modules/$V/kernel" -name 'thunderbolt_net.ko*' 2>/dev/null | head -n 1)
+  [ -n "$STOCK" ] || die "kernel $V has no thunderbolt_net module of its own to go back to"
+  [ "$(modinfo -F vermagic "$KO")" = "$(modinfo -F vermagic "$STOCK")" ] || die "$KO was built for '$(modinfo -F vermagic "$KO")', the kernel's own for '$(modinfo -F vermagic "$STOCK")'"
+  mkdir -p "$U"; install -m 644 "$KO" "$F.new"; sha "$F.new" >> "$MARK"; mv "$F.new" "$F"
+  dep || { undo; die "depmod failed: undone"; }
+  [ "$(readlink -f "$(chosen)")" = "$(readlink -f "$F")" ] || { undo; die "this system does not prefer updates/: undone"; } ;;
+off)
+  if [ -e "$F" ] || [ -e "$MARK" ]; then ours || die "$F is not ours: left alone"; undo; fi ;;
+status) ;;
+*) echo "usage: tbnet-ring on [KO] | off | status" >&2; exit 2 ;;
+esac
+echo "next boot of $V: $(chosen), srcversion $(modinfo ${R:+-b "$R"} -k "$V" -F srcversion thunderbolt_net)"
+echo "loaded now: srcversion $(cat /sys/module/thunderbolt_net/srcversion 2>/dev/null || echo none)"
